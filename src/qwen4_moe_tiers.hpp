@@ -22,7 +22,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -30,8 +29,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+#include "platform.hpp"
 
 namespace xe2 {
 
@@ -167,7 +166,7 @@ private:
 // Reads exact `nbytes` starting at `file_off` into 4 KiB-aligned `aligned_buf` (capacity
 // `aligned_buf_cap >= moe_row_region_bytes(nbytes)`). O_DIRECT reads use the aligned superset, so the requested bytes
 // normally live at aligned_buf + (file_off % 4 KiB); a buffered fallback reads them at aligned_buf + 0.
-inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t nbytes,
+inline void moe_pread_range_exact(xep::fd_t fd_dir, xep::fd_t fd_buf, uint64_t file_off, size_t nbytes,
                                   uint8_t* aligned_buf, size_t aligned_buf_cap,
                                   size_t& out_skew, bool& direct_ok) {
     out_skew = 0;
@@ -181,11 +180,11 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
     const uint64_t base = file_off - skew0;
 
     auto buffered_exact = [&](uint64_t off, uint8_t* dst, size_t bytes) {
-        const int fd = fd_buf >= 0 ? fd_buf : fd_dir;
-        if (fd < 0) throw std::runtime_error("moe_pread_range_exact: no buffered file descriptor");
+        const xep::fd_t fd = (fd_buf != xep::kInvalidFd) ? fd_buf : fd_dir;
+        if (fd == xep::kInvalidFd) throw std::runtime_error("moe_pread_range_exact: no buffered file descriptor");
         size_t pos = 0;
         while (pos < bytes) {
-            const ssize_t n = ::pread(fd, dst + pos, bytes - pos, (off_t)(off + pos));
+            const long long n = xep::file_pread(fd, dst + pos, bytes - pos, off + pos);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
@@ -194,11 +193,11 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
             pos += (size_t)n;
         }
         if (pos < bytes) throw std::runtime_error("short pread: got " + std::to_string(pos) + " of " + std::to_string(bytes) + " bytes");
-        if (bytes != 0) ::posix_fadvise(fd, (off_t)off, (off_t)bytes, POSIX_FADV_DONTNEED);
+        if (bytes != 0) xep::file_fadvise_dontneed(fd, off, bytes);
     };
 
-    if (!direct_ok || fd_dir < 0) {
-        if (fd_buf < 0) throw std::runtime_error("moe_pread_range_exact: no buffered file descriptor");
+    if (!direct_ok || fd_dir == xep::kInvalidFd) {
+        if (fd_buf == xep::kInvalidFd) throw std::runtime_error("moe_pread_range_exact: no buffered file descriptor");
         buffered_exact(file_off, aligned_buf, nbytes);
         return;
     }
@@ -208,20 +207,20 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
     bool fallback_buf = false;
     while (got < min_bytes) {
         if (got > 0 && ((got % kMoeIoAlign) != 0 || ((len - got) % kMoeIoAlign) != 0)) {
-            if (fd_buf < 0) break;
+            if (fd_buf == xep::kInvalidFd) break;
             fallback_buf = true;
             break;
         }
-        const ssize_t n = ::pread(fd_dir, aligned_buf + got, len - got, (off_t)(base + got));
+        const long long n = xep::file_pread(fd_dir, aligned_buf + got, len - got, base + got);
         if (n < 0) {
             if (errno == EINTR) continue;
-            if (errno == EFAULT && fd_buf >= 0) {
-                direct_ok = false;   // e.g. host memory the driver did not import: use the buffered fd permanently
+            if (errno == EFAULT && fd_buf != xep::kInvalidFd) {
+                direct_ok = false;   // host memory the driver did not import: use the buffered fd permanently
                 buffered_exact(file_off, aligned_buf, nbytes);
                 out_skew = 0;
                 return;
             }
-            if (errno == EINVAL && fd_buf >= 0) {   // final partial block at EOF (or a driver alignment refusal)
+            if (errno == EINVAL && fd_buf != xep::kInvalidFd) {   // final partial block at EOF (or an alignment refusal)
                 fallback_buf = true;
                 break;
             }
@@ -234,7 +233,7 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
         const size_t start_pos = std::max(got, skew0);
         size_t pos = start_pos;
         while (pos < min_bytes) {
-            const ssize_t n = ::pread(fd_buf, aligned_buf + pos, min_bytes - pos, (off_t)(base + pos));
+            const long long n = xep::file_pread(fd_buf, aligned_buf + pos, min_bytes - pos, base + pos);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
@@ -242,7 +241,7 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
             if (n == 0) break;
             pos += (size_t)n;
         }
-        if (pos > start_pos) ::posix_fadvise(fd_buf, (off_t)(base + start_pos), (off_t)(pos - start_pos), POSIX_FADV_DONTNEED);
+        if (pos > start_pos) xep::file_fadvise_dontneed(fd_buf, base + start_pos, pos - start_pos);
         got = pos;
     }
     if (got < min_bytes) throw std::runtime_error("short pread: got " + std::to_string(got) + " of " + std::to_string(min_bytes) + " bytes");
@@ -252,9 +251,9 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
 class MoePreadPool {
 public:
     struct Job {
-        int fd = -1;
-        int fd_buf = -1;            // direct mode: buffered fallback for the final unaligned EOF block
-        bool direct = false;        // fd uses O_DIRECT alignment rules
+        xep::fd_t fd = xep::kInvalidFd;
+        xep::fd_t fd_buf = xep::kInvalidFd; // direct mode: buffered fallback for the final unaligned EOF block
+        bool direct = false;        // fd uses unbuffered (aligned) reads
         uint64_t off = 0;           // file offset (4 KiB aligned unless the job is a buffered read)
         size_t len = 0;             // bytes requested
         uint8_t* dst = nullptr;     // pread target; null = read into the worker's aligned bounce buffer, then copy
@@ -340,9 +339,9 @@ private:
 
     struct Bounce {
         void* p = nullptr; size_t cap = 0;
-        ~Bounce() { std::free(p); }
+        ~Bounce() { xep::aligned_free(p); }
         uint8_t* get(size_t n) {
-            if (n > cap) { std::free(p); p = nullptr; if (posix_memalign(&p, kMoeIoAlign, n) != 0) throw std::runtime_error("posix_memalign failed"); cap = n; }
+            if (n > cap) { xep::aligned_free(p); p = nullptr; if (xep::aligned_alloc_ptr(&p, kMoeIoAlign, n) != 0) throw std::runtime_error("aligned alloc failed"); cap = n; }
             return static_cast<uint8_t*>(p);
         }
     };
@@ -353,16 +352,16 @@ private:
         size_t got = 0;
         bool fallback_buf = false;
         // Stop as soon as the requested expert bytes are present. The aligned tail beyond them may end in the
-        // final partial file block; a second O_DIRECT pread of that unaligned remainder fails with EINVAL.
+        // final partial file block, which unbuffered reads reject.
         while (got < min_bytes) {
             if (j.direct && got > 0 && ((got % kMoeIoAlign) != 0 || ((j.len - got) % kMoeIoAlign) != 0)) {
-                if (j.fd_buf >= 0) fallback_buf = true;
+                if (j.fd_buf != xep::kInvalidFd) fallback_buf = true;
                 break;
             }
-            const ssize_t n = ::pread(j.fd, target + got, j.len - got, (off_t)(j.off + got));
+            const long long n = xep::file_pread(j.fd, target + got, j.len - got, j.off + got);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                if (j.direct && errno == EINVAL && j.fd_buf >= 0) { fallback_buf = true; break; }
+                if (j.direct && errno == EINVAL && j.fd_buf != xep::kInvalidFd) { fallback_buf = true; break; }
                 throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
             }
             if (n == 0) break;   // EOF: the aligned superset may run past the end of the last tensor
@@ -372,7 +371,7 @@ private:
             const size_t start = std::max(got, j.skew);
             size_t pos = start;
             while (pos < min_bytes) {
-                const ssize_t n = ::pread(j.fd_buf, target + pos, min_bytes - pos, (off_t)(j.off + pos));
+                const long long n = xep::file_pread(j.fd_buf, target + pos, min_bytes - pos, j.off + pos);
                 if (n < 0) {
                     if (errno == EINTR) continue;
                     throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
@@ -380,12 +379,12 @@ private:
                 if (n == 0) break;
                 pos += (size_t)n;
             }
-            if (pos > start) ::posix_fadvise(j.fd_buf, (off_t)(j.off + start), (off_t)(pos - start), POSIX_FADV_DONTNEED);
+            if (pos > start) xep::file_fadvise_dontneed(j.fd_buf, j.off + start, pos - start);
             got = pos;
         }
         if (got < min_bytes) throw std::runtime_error("short pread: got " + std::to_string(got) + " of " + std::to_string(min_bytes) + " bytes");
         if (!j.dst) std::memcpy(j.copy_to + j.skew, target + j.skew, j.need);
-        if (j.drop_cache) ::posix_fadvise(j.fd, (off_t)j.off, (off_t)j.len, POSIX_FADV_DONTNEED);
+        if (j.drop_cache) xep::file_fadvise_dontneed(j.fd, j.off, j.len);
     }
     void loop() {
         Bounce bounce;
@@ -460,11 +459,11 @@ public:
         }
         slot_bytes_ = moe_align_up(max_slot);
         for (const auto& path : shard_paths) {
-            const int fb = ::open(path.c_str(), O_RDONLY);
-            if (fb < 0) throw std::runtime_error("MoeTierStore: cannot open " + path + ": " + std::strerror(errno));
-            try { fd_buf_.push_back(fb); } catch (...) { ::close(fb); throw; }
-            const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);   // -1 on tmpfs and some FUSE mounts
-            try { fd_dir_.push_back(fd); } catch (...) { if (fd >= 0) ::close(fd); throw; }
+            const xep::fd_t fb = xep::file_open_read(path.c_str(), /*direct=*/false);
+            if (fb == xep::kInvalidFd) throw std::runtime_error("MoeTierStore: cannot open " + path + ": " + std::strerror(errno));
+            try { fd_buf_.push_back(fb); } catch (...) { xep::file_close(fb); throw; }
+            const xep::fd_t fd = xep::file_open_read(path.c_str(), /*direct=*/true);
+            try { fd_dir_.push_back(fd); } catch (...) { xep::file_close(fd); throw; }
         }
         for (const auto& l : cold_) for (const auto& row : l) if (row.file_idx >= fd_buf_.size()) throw std::invalid_argument("MoeTierStore: row names an unknown shard");
         // Host slots in chunks of 256 slots, then the bounce ring (two halves of ring_slots / 2).
@@ -542,8 +541,8 @@ public:
                 try { if (free_imported_) free_imported_(b.first, b.second); } catch (...) {}
             }
             imported_bufs_.clear();
-            for (int fd : fd_buf_) ::close(fd);
-            for (int fd : fd_dir_) if (fd >= 0) ::close(fd);
+            for (xep::fd_t fd : fd_buf_) xep::file_close(fd);
+            for (xep::fd_t fd : fd_dir_) xep::file_close(fd);
             throw;
         }
     }
@@ -553,8 +552,8 @@ public:
             try { if (free_imported_) free_imported_(b.first, b.second); } catch (...) {}
         }
         imported_bufs_.clear();
-        for (int fd : fd_buf_) ::close(fd);
-        for (int fd : fd_dir_) if (fd >= 0) ::close(fd);
+        for (xep::fd_t fd : fd_buf_) xep::file_close(fd);
+        for (xep::fd_t fd : fd_dir_) xep::file_close(fd);
     }
     MoeTierStore(const MoeTierStore&) = delete;
     MoeTierStore& operator=(const MoeTierStore&) = delete;
@@ -805,7 +804,7 @@ private:
     int ring_slots_;
     MoePreadPool pool_;
     size_t slot_bytes_ = 0;
-    std::vector<int> fd_buf_, fd_dir_;
+    std::vector<xep::fd_t> fd_buf_, fd_dir_;
     FreeHost free_imported_;
     std::vector<std::pair<uint8_t*, size_t>> imported_bufs_;
     bool using_imported_host_ = false;
@@ -897,43 +896,43 @@ private:
             else if (f == "buffered") mode_ = MoeIoMode::Buffered;
             else throw std::invalid_argument("XE_MOE_IO_MODE must be direct, bounce or buffered (got '" + f + "')");
             bool all_dir = !fd_dir_.empty();
-            for (int fd : fd_dir_) if (fd < 0) all_dir = false;
-            if (mode_ != MoeIoMode::Buffered && !all_dir) throw std::runtime_error("Fail-closed: XE_MOE_IO_MODE=" + f + " needs O_DIRECT");
+            for (xep::fd_t fd : fd_dir_) if (fd == xep::kInvalidFd) all_dir = false;
+            if (mode_ != MoeIoMode::Buffered && !all_dir) throw std::runtime_error("Fail-closed: XE_MOE_IO_MODE=" + f + " needs unbuffered file access");
             note_ = "forced";
             return;
         }
-        for (int fd : fd_dir_) if (fd < 0) { mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT open failed (tmpfs or FUSE?)"; return; }
+        for (xep::fd_t fd : fd_dir_) if (fd == xep::kInvalidFd) { mode_ = MoeIoMode::Buffered; note_ = "unbuffered open failed"; return; }
         const MoeColdRow& row = cold_[0][0];
         const uint64_t off = row.base_off;
         const size_t skew = (size_t)(off % kMoeIoAlign), len = moe_align_up(skew + row.per_expert);
         uint8_t* scratch = ring_;   // pinned, 4 KiB aligned, unused until the first prefill; len <= slot_bytes_
-        ssize_t n = -1;
+        long long n = -1;
         for (;;) {
-            n = ::pread(fd_dir_[row.file_idx], scratch, len, (off_t)(off - skew));
+            n = xep::file_pread(fd_dir_[row.file_idx], scratch, len, off - skew);
             if (n < 0 && errno == EINTR) continue;
             break;
         }
-        if (n >= (ssize_t)(skew + row.per_expert)) {
-            if (expect && std::memcmp(scratch + skew, expect, row.per_expert) != 0) throw std::runtime_error("Fail-closed: O_DIRECT probe read different bytes than the mapped file");
+        if (n >= (long long)(skew + row.per_expert)) {
+            if (expect && std::memcmp(scratch + skew, expect, row.per_expert) != 0) throw std::runtime_error("Fail-closed: unbuffered probe read different bytes than the mapped file");
             mode_ = MoeIoMode::Direct;
-            note_ = using_imported_host_ ? "O_DIRECT into imported host memory (zero-bounce)" : "O_DIRECT into pinned memory";
+            note_ = using_imported_host_ ? "unbuffered into imported host memory (zero-bounce)" : "unbuffered into pinned memory";
             return;
         }
         const int err = n < 0 ? errno : 0;
-        if (n < 0 && err != EFAULT && err != EINVAL) throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(err));
+        if (n < 0 && err != EFAULT && err != EINVAL) throw std::runtime_error(std::string("Fail-closed: unbuffered probe read failed: ") + std::strerror(err));
         void* heap = nullptr;
-        if (posix_memalign(&heap, kMoeIoAlign, len) != 0) throw std::runtime_error("posix_memalign failed");
-        ssize_t m = -1;
+        if (xep::aligned_alloc_ptr(&heap, kMoeIoAlign, len) != 0) throw std::runtime_error("aligned alloc failed");
+        long long m = -1;
         for (;;) {
-            m = ::pread(fd_dir_[row.file_idx], heap, len, (off_t)(off - skew));
+            m = xep::file_pread(fd_dir_[row.file_idx], heap, len, off - skew);
             if (m < 0 && errno == EINTR) continue;
             break;
         }
-        const bool ok = m >= (ssize_t)(skew + row.per_expert) &&
+        const bool ok = m >= (long long)(skew + row.per_expert) &&
                         (!expect || std::memcmp(static_cast<uint8_t*>(heap) + skew, expect, row.per_expert) == 0);
-        std::free(heap);
-        if (ok) { mode_ = MoeIoMode::Bounce; note_ = std::string("O_DIRECT into pinned memory failed (") + (n < 0 ? std::strerror(err) : "short read") + "); aligned heap buffer + memcpy"; return; }
-        mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
+        xep::aligned_free(heap);
+        if (ok) { mode_ = MoeIoMode::Bounce; note_ = std::string("unbuffered into pinned memory failed (") + (n < 0 ? std::strerror(err) : "short read") + "); aligned heap buffer + memcpy"; return; }
+        mode_ = MoeIoMode::Buffered; note_ = "unbuffered reads failed; buffered preads";
     }
 };
 

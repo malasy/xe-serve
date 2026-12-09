@@ -3,9 +3,7 @@ project(xe_serve VERSION 0.14.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Threads REQUIRED)
-
-add_executable(xe-serve
+set(XE_SERVE_SOURCES
     src/l0_runtime.cpp
     src/safetensors.cpp
     src/checkpoint_inspect.cpp
@@ -28,9 +26,40 @@ add_executable(xe-serve
     src/inkling2_dspark.cpp
     src/main.cpp
 )
+
+add_executable(xe-serve ${XE_SERVE_SOURCES})
 target_include_directories(xe-serve PRIVATE src)
-target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
-target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+
+if(MSVC)
+    # Windows: MSVC + Intel Level Zero SDK (ze_loader.lib).  The loader DLL ships with the
+    # Intel graphics driver in C:\Windows\System32.
+    set(LEVEL_ZERO_ROOT "C:/Program Files/LevelZeroSDK/1.33.1" CACHE PATH "Intel Level Zero SDK root")
+    find_path(LEVEL_ZERO_INCLUDE_DIR
+        NAMES level_zero/ze_api.h
+        HINTS "${LEVEL_ZERO_ROOT}/include" "$ENV{LEVEL_ZERO_ROOT}/include"
+        REQUIRED)
+    find_library(ZE_LOADER_LIB
+        NAMES ze_loader ze_loader.lib
+        HINTS "${LEVEL_ZERO_ROOT}/lib" "$ENV{LEVEL_ZERO_ROOT}/lib"
+        REQUIRED)
+
+    target_include_directories(xe-serve PRIVATE "${LEVEL_ZERO_INCLUDE_DIR}")
+    # /O2 only for Release: an unconditional /O2 collides with the Debug default /RTC1 (D8016).
+    target_compile_options(xe-serve PRIVATE
+        $<$<CONFIG:Release>:/O2>
+        /W3 /MP /EHsc /utf-8 /bigobj /Zc:__cplusplus /permissive-)
+    target_compile_definitions(xe-serve PRIVATE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+        UNICODE=0
+    )
+    target_link_libraries(xe-serve PRIVATE "${ZE_LOADER_LIB}" ws2_32)
+else()
+    find_package(Threads REQUIRED)
+    target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
+    target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+endif()
 
 # Build commit for --version and /v1/capabilities. Resolved at configure time; outside a git
 # checkout (Docker context, release tarball) src/version.hpp falls back to "unknown".
@@ -64,8 +93,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
         src/l0_runtime.cpp
     )
     target_include_directories(test_qwen3_tp_gpu PRIVATE src)
-    target_compile_options(test_qwen3_tp_gpu PRIVATE -O3 -Wall -Wextra)
-    target_link_libraries(test_qwen3_tp_gpu PRIVATE ze_loader Threads::Threads)
+    if(MSVC)
+        target_include_directories(test_qwen3_tp_gpu PRIVATE "${LEVEL_ZERO_INCLUDE_DIR}")
+        target_compile_options(test_qwen3_tp_gpu PRIVATE
+            $<$<CONFIG:Release>:/O2>
+            /W3 /MP /EHsc /utf-8 /bigobj /Zc:__cplusplus /permissive-)
+        target_compile_definitions(test_qwen3_tp_gpu PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE=0)
+        target_link_libraries(test_qwen3_tp_gpu PRIVATE "${ZE_LOADER_LIB}" ws2_32)
+    else()
+        find_package(Threads REQUIRED)
+        target_compile_options(test_qwen3_tp_gpu PRIVATE -O3 -Wall -Wextra)
+        target_link_libraries(test_qwen3_tp_gpu PRIVATE ze_loader Threads::Threads)
+    endif()
 endif()
 
 # GPU A/B test for --vision-residency. Needs a 333-tensor BF16 vision file (real, or one from

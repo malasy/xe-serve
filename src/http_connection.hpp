@@ -4,11 +4,10 @@
 #pragma once
 
 #include "http_worker_pool.hpp"
+#include "platform.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -91,13 +90,11 @@ int read_chunk_trailers(std::string& stream, std::string& read_ahead, size_t lim
 }
 
 template <class Stop, class Read, class Handle, class ReadError>
-void run_http_connection(int fd, const Stop& stop, Read read, const Handle& handle, const ReadError& read_error,
+void run_http_connection(xep::sock_t fd, const Stop& stop, Read read, const Handle& handle, const ReadError& read_error,
                          double keep_alive_idle_seconds = 15.0) {
-    timeval timeout{30, 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    int no_delay = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay));
+    xep::net_set_timeout(fd, SO_RCVTIMEO, 30000);
+    xep::net_set_timeout(fd, SO_SNDTIMEO, 30000);
+    xep::net_set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
 
     constexpr int max_requests = 100;
     std::string read_ahead;

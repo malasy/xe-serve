@@ -6,17 +6,14 @@
 #ifndef XE_SAFETENSORS_CPU_ONLY
 #include "l0_runtime.hpp"
 #endif
+#include "platform.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <set>
 #include <stdexcept>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace xe2 {
 
@@ -36,10 +33,10 @@ size_t align_up_io(size_t v) {
     return (v + kIoAlign - 1) / kIoAlign * kIoAlign;
 }
 
-void buffered_pread_exact(int fd, uint64_t off, uint8_t* dst, size_t bytes) {
+void buffered_pread_exact(xep::fd_t fd, uint64_t off, uint8_t* dst, size_t bytes) {
     size_t pos = 0;
     while (pos < bytes) {
-        const ssize_t n = ::pread(fd, dst + pos, bytes - pos, (off_t)(off + pos));
+        const long long n = xep::file_pread(fd, dst + pos, bytes - pos, off + pos);
         if (n < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error(std::string("safetensors pread failed: ") + std::strerror(errno));
@@ -51,10 +48,10 @@ void buffered_pread_exact(int fd, uint64_t off, uint8_t* dst, size_t bytes) {
         throw std::runtime_error("short safetensors pread: got " + std::to_string(pos) +
                                  " of " + std::to_string(bytes) + " bytes");
     }
-    if (bytes != 0) ::posix_fadvise(fd, (off_t)off, (off_t)bytes, POSIX_FADV_DONTNEED);
+    if (bytes != 0) xep::file_fadvise_dontneed(fd, off, bytes);
 }
 
-void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t nbytes,
+void stream_pread_range_exact(xep::fd_t fd_dir, xep::fd_t fd_buf, uint64_t file_off, size_t nbytes,
                               uint8_t* aligned_buf, size_t aligned_buf_cap,
                               size_t& out_skew, bool& direct_ok) {
     out_skew = 0;
@@ -67,8 +64,8 @@ void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t 
     const size_t len = align_up_io(min_bytes);
     const uint64_t base = file_off - skew0;
 
-    if (!direct_ok || fd_dir < 0) {
-        if (fd_buf < 0) throw std::runtime_error("H2DStream: no buffered file descriptor");
+    if (!direct_ok || fd_dir == xep::kInvalidFd) {
+        if (fd_buf == xep::kInvalidFd) throw std::runtime_error("H2DStream: no buffered file descriptor");
         buffered_pread_exact(fd_buf, file_off, aligned_buf, nbytes);
         return;
     }
@@ -78,20 +75,20 @@ void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t 
     bool fallback_buf = false;
     while (got < min_bytes) {
         if (got > 0 && ((got % kIoAlign) != 0 || ((len - got) % kIoAlign) != 0)) {
-            if (fd_buf < 0) break;
+            if (fd_buf == xep::kInvalidFd) break;
             fallback_buf = true;
             break;
         }
-        const ssize_t n = ::pread(fd_dir, aligned_buf + got, len - got, (off_t)(base + got));
+        const long long n = xep::file_pread(fd_dir, aligned_buf + got, len - got, base + got);
         if (n < 0) {
             if (errno == EINTR) continue;
-            if (errno == EFAULT && fd_buf >= 0) {
+            if (errno == EFAULT && fd_buf != xep::kInvalidFd) {
                 direct_ok = false;
                 buffered_pread_exact(fd_buf, file_off, aligned_buf, nbytes);
                 out_skew = 0;
                 return;
             }
-            if (errno == EINVAL && fd_buf >= 0) {
+            if (errno == EINVAL && fd_buf != xep::kInvalidFd) {
                 fallback_buf = true;
                 break;
             }
@@ -104,7 +101,7 @@ void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t 
         const size_t start_pos = std::max(got, skew0);
         size_t pos = start_pos;
         while (pos < min_bytes) {
-            const ssize_t n = ::pread(fd_buf, aligned_buf + pos, min_bytes - pos, (off_t)(base + pos));
+            const long long n = xep::file_pread(fd_buf, aligned_buf + pos, min_bytes - pos, base + pos);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error(std::string("safetensors buffered pread failed: ") + std::strerror(errno));
@@ -113,7 +110,7 @@ void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t 
             pos += (size_t)n;
         }
         if (pos > start_pos) {
-            ::posix_fadvise(fd_buf, (off_t)(base + start_pos), (off_t)(pos - start_pos), POSIX_FADV_DONTNEED);
+            xep::file_fadvise_dontneed(fd_buf, base + start_pos, pos - start_pos);
         }
         got = pos;
     }
@@ -143,8 +140,8 @@ SafetensorsStore::H2DStream::~H2DStream() noexcept {
         }
     }
     for (auto& kv : fds_) {
-        if (kv.second.dir >= 0) ::close(kv.second.dir);
-        if (kv.second.buf >= 0) ::close(kv.second.buf);
+        if (kv.second.dir != xep::kInvalidFd) xep::file_close(kv.second.dir);
+        if (kv.second.buf != xep::kInvalidFd) xep::file_close(kv.second.buf);
     }
 }
 
@@ -176,18 +173,18 @@ SafetensorsStore::H2DStream::fds_for(const SafetensorsStore& st, uint32_t file_i
     auto it = fds_.find(path);
     if (it != fds_.end()) return it->second;
     Fds f;
-    f.buf = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (f.buf < 0) {
+    f.buf = xep::file_open_read(path.c_str(), /*direct=*/false);
+    if (f.buf == xep::kInvalidFd) {
         throw std::runtime_error("H2DStream: cannot open " + path + ": " + std::strerror(errno));
     }
-    f.dir = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    f.dir = xep::file_open_read(path.c_str(), /*direct=*/true);
     try {
         auto inserted = fds_.emplace(path, f);
         if (!inserted.second) throw std::logic_error("H2DStream: duplicate shard fd cache entry");
         return inserted.first->second;
     } catch (...) {
-        if (f.dir >= 0) ::close(f.dir);
-        ::close(f.buf);
+        if (f.dir != xep::kInvalidFd) xep::file_close(f.dir);
+        xep::file_close(f.buf);
         throw;
     }
 }
@@ -246,7 +243,7 @@ void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
         const size_t len = std::min(H2DStream::kChunkBytes, tv.nbytes - done);
         size_t pos = 0;
         while (pos < len) {
-            const ssize_t n = ::pread(mf.fd, dst + done + pos, len - pos, (off_t)(tv.file_off + done + pos));
+            const long long n = xep::file_pread(mf.fd, dst + done + pos, len - pos, tv.file_off + done + pos);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error(std::string("read_tensor pread failed: ") + std::strerror(errno));
@@ -258,7 +255,7 @@ void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
             throw std::runtime_error("short read_tensor pread: got " + std::to_string(done + pos) +
                                      " of " + std::to_string(tv.nbytes) + " bytes");
         }
-        ::posix_fadvise(mf.fd, (off_t)(tv.file_off + done), (off_t)len, POSIX_FADV_DONTNEED);
+        xep::file_fadvise_dontneed(mf.fd, tv.file_off + done, len);
         done += len;
     }
 }
@@ -267,22 +264,20 @@ SafetensorsStore::~SafetensorsStore() { close_all(); }
 
 void SafetensorsStore::drop_pages() const {
     for (auto& mf : files_) {
-        if (mf.base && mf.base != MAP_FAILED) {
-            madvise(mf.base, mf.size, MADV_DONTNEED);
-        }
+        if (mf.base) xep::file_evict_pages(mf.base, mf.size);
     }
 }
 
 void SafetensorsStore::close_all() {
     const bool evict = (std::getenv("XE_EVICT_WEIGHTS") != nullptr);
     for (auto& mf : files_) {
-        if (mf.base && mf.base != MAP_FAILED) {
-            if (evict) madvise(mf.base, mf.size, MADV_DONTNEED);
-            munmap(mf.base, mf.size);
+        if (mf.base) {
+            if (evict) xep::file_evict_pages(mf.base, mf.size);
+            xep::file_munmap(mf.base, mf.size);
         }
-        if (mf.fd >= 0) {
-            if (evict) posix_fadvise(mf.fd, 0, 0, POSIX_FADV_DONTNEED);
-            close(mf.fd);
+        if (mf.fd != xep::kInvalidFd) {
+            if (evict) xep::file_fadvise_dontneed(mf.fd, 0, 0);
+            xep::file_close(mf.fd);
         }
     }
     files_.clear();
@@ -311,15 +306,15 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
 
 void SafetensorsStore::open_file(const std::string& path) {
     {
-        int fd = open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("Cannot open safetensors shard: " + path);
-        struct stat st{};
-        if (fstat(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + path); }
-        if (st.st_size < 8) { close(fd); throw std::runtime_error("Truncated safetensors (<8 B): " + path); }
-        size_t fsz = (size_t)st.st_size;
-        void* base = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (base == MAP_FAILED) { close(fd); throw std::runtime_error("mmap failed: " + path); }
-        madvise(base, fsz, MADV_SEQUENTIAL);
+        xep::fd_t fd = xep::file_open_read(path.c_str(), /*direct=*/false);
+        if (fd == xep::kInvalidFd) throw std::runtime_error("Cannot open safetensors shard: " + path);
+        uint64_t file_sz = 0;
+        if (!xep::file_size(fd, file_sz)) { xep::file_close(fd); throw std::runtime_error("file size failed: " + path); }
+        if (file_sz < 8) { xep::file_close(fd); throw std::runtime_error("Truncated safetensors (<8 B): " + path); }
+        size_t fsz = (size_t)file_sz;
+        void* base = xep::file_mmap_read(fd, fsz);
+        if (base == nullptr) { xep::file_close(fd); throw std::runtime_error("mmap failed: " + path); }
+        xep::file_advise_sequential(base, fsz);
         files_.push_back({path, fd, base, fsz});
 
         const uint8_t* ptr = static_cast<const uint8_t*>(base);

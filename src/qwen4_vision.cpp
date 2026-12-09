@@ -12,17 +12,21 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
-#include <sys/stat.h>
+#include <filesystem>
 
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#endif
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #include "../third_party/stb_image.h"
+#if defined(__GNUC__)
 #pragma GCC diagnostic pop
+#endif
 
 namespace xe2 {
 
@@ -358,9 +362,10 @@ bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
 
 namespace {
 bool path_exists(const std::string& p, bool& is_dir) {
-    struct stat st{};
-    if (stat(p.c_str(), &st) != 0) return false;
-    is_dir = S_ISDIR(st.st_mode);
+    std::error_code ec;
+    const auto st = std::filesystem::status(std::filesystem::path(p), ec);
+    if (ec || !std::filesystem::exists(st)) return false;
+    is_dir = std::filesystem::is_directory(st);
     return true;
 }
 } // namespace

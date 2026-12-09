@@ -4,6 +4,7 @@
 #pragma once
 #include "qwen4_gdn_state.hpp"
 #include "sha256.hpp"
+#include "platform.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -694,16 +695,7 @@ public:
     }
 
     static size_t mem_available_bytes() {
-        std::ifstream f("/proc/meminfo");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("MemAvailable:", 0) == 0) {
-                unsigned long long kb = 0;
-                if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) return (size_t)kb * 1024ULL;
-                break;
-            }
-        }
-        return 0;
+        return xep::mem_available_bytes();
     }
 
     // avail_bytes: host RAM the budget is sized against (tests pass a fixed value).

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "platform.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -11,15 +13,13 @@
 #include <string>
 #include <thread>
 
-#include <sys/socket.h>
-
 namespace xe2 {
 
 // One timer per active SSE stream, bounded by the HTTP worker pool. It keeps
 // running while the request waits for a slot or the backend has no callbacks.
 class HttpSseHeartbeat {
     using Clock = std::chrono::steady_clock;
-    const int fd_;
+    const xep::sock_t fd_;
     const std::chrono::milliseconds interval_;
     const std::string frame_;
     Clock::time_point deadline_;
@@ -38,22 +38,22 @@ class HttpSseHeartbeat {
             if (Clock::now() < deadline_) continue;
 
             const auto size = frame_.size();
-            const auto sent = ::send(fd_, frame_.data(), size, MSG_NOSIGNAL | MSG_DONTWAIT);
-            if (sent == static_cast<ssize_t>(size)) {
+            const auto sent = xep::net_send_nb(fd_, frame_.data(), size, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (sent == static_cast<long long>(size)) {
                 deadline_ = Clock::now() + interval_;
             } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
                 // Backpressure on the socket must not stall the timer or the HTTP worker.
                 deadline_ = Clock::now() + std::min(interval_, std::chrono::milliseconds(250));
             } else {
                 // A partial frame cannot be followed by application data safely.
-                ::shutdown(fd_, SHUT_RDWR);
+                xep::net_shutdown(fd_, SHUT_RDWR);
                 return;
             }
         }
     }
 
 public:
-    HttpSseHeartbeat(int fd, std::chrono::milliseconds interval, std::string frame = ": keep-alive\n\n")
+    HttpSseHeartbeat(xep::sock_t fd, std::chrono::milliseconds interval, std::string frame = ": keep-alive\n\n")
         : fd_(fd), interval_(interval), frame_(std::move(frame)), deadline_(Clock::now() + interval) {
         if (interval_.count() > 0) timer_ = std::thread([this] { run(); });
     }

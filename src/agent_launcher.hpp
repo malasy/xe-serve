@@ -19,17 +19,7 @@
 #include "proto_common.hpp"
 #include "qwen4_vision_residency.hpp"
 #include "version.hpp"
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <fcntl.h>
-#include <unistd.h>
+#include "platform.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -657,23 +647,13 @@ inline bool build_launch_plan(const LaunchConfig& cfg, LaunchPlan& out, std::str
     return true;
 }
 
-inline std::string shell_single_quote(const std::string& s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out.push_back(c);
-    }
-    out.push_back('\'');
-    return out;
-}
-
 inline std::string format_env_exports(const LaunchPlan& plan) {
     std::ostringstream oss;
     for (const auto& u : plan.unset_env) {
-        oss << "unset " << u << "\n";
+        oss << xep::shell_unset_cmd(u);
     }
     for (const auto& kv : plan.set_env) {
-        oss << "export " << kv.first << "=" << shell_single_quote(kv.second) << "\n";
+        oss << xep::shell_set_cmd(kv.first, kv.second);
     }
     if (!plan.instructions.empty()) {
         std::istringstream iss(plan.instructions);
@@ -698,9 +678,8 @@ inline bool sync_agent_models_json(const std::string& harness, const std::string
     }
     std::string home = home_override;
     if (home.empty()) {
-        const char* h = std::getenv("HOME");
-        if (!h || h[0] == '\0') { err = "HOME is not set; cannot locate " + harness + " config"; return false; }
-        home = h;
+        home = xep::home_dir();
+        if (home.empty()) { err = "home directory is not set; cannot locate " + harness + " config"; return false; }
     }
     fs::path dir = fs::path(home) / ("." + harness) / "agent";
     std::error_code ec;
@@ -766,7 +745,7 @@ inline bool sync_agent_models_json(const std::string& harness, const std::string
         if (!ofs) { err = "Cannot write " + tmp.string(); return false; }
         ofs << json_stringify(root) << "\n";
     }
-    if (::rename(tmp.c_str(), file.c_str()) != 0) {
+    if (!xep::replace_file(tmp.string(), file.string())) {
         err = "Failed to replace " + file.string() + ": " + std::strerror(errno);
         return false;
     }
@@ -777,9 +756,7 @@ inline bool sync_agent_models_json(const std::string& harness, const std::string
 // ---- Runtime helpers: pidfiles, local HTTP probe, detached serve spawn ----------------------
 
 inline std::string runtime_dir() {
-    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-    std::string base = (xdg && xdg[0] != '\0') ? std::string(xdg) : std::string("/tmp");
-    return base + "/xe-serve";
+    return xep::runtime_dir();
 }
 
 inline std::string pidfile_path(int port) {
@@ -796,37 +773,35 @@ inline bool http_get_local(const std::string& host, int port, const std::string&
                            int timeout_ms = 2000) {
     out_status = 0;
     out_body.clear();
+    if (!xep::net_init()) return false;
     const std::string ip = (host == "localhost") ? "127.0.0.1" : host;
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    xep::sock_t fd = xep::net_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
 
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    xep::net_set_nonblocking(fd, true);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (::inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
-        ::close(fd);
+    if (xep::net_pton_v4(ip.c_str(), &addr.sin_addr) != 1) {
+        xep::net_close(fd);
         return false;
     }
 
-    int rc = ::connect(fd, (sockaddr*)&addr, sizeof(addr));
+    int rc = xep::net_connect(fd, (sockaddr*)&addr, (int)sizeof(addr));
     if (rc < 0) {
-        if (errno != EINPROGRESS) { ::close(fd); return false; }
-        pollfd pfd{fd, POLLOUT, 0};
-        if (::poll(&pfd, 1, timeout_ms) <= 0) { ::close(fd); return false; }
+        if (errno != EINPROGRESS && errno != EAGAIN) { xep::net_close(fd); return false; }
+        xep::pollfd pfd{fd, POLLOUT, 0};
+        if (xep::net_poll(&pfd, 1, timeout_ms) <= 0) { xep::net_close(fd); return false; }
         int so_err = 0;
-        socklen_t slen = sizeof(so_err);
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
-            ::close(fd);
+        if (xep::net_get_int_opt(fd, SOL_SOCKET, SO_ERROR, &so_err) != 0 || so_err != 0) {
+            xep::net_close(fd);
             return false;
         }
     }
-    if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
-    struct timeval tv{std::max(1, timeout_ms / 1000), (timeout_ms % 1000) * 1000};
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    xep::net_set_nonblocking(fd, false);
+    xep::net_set_timeout(fd, SO_RCVTIMEO, timeout_ms);
+    xep::net_set_timeout(fd, SO_SNDTIMEO, timeout_ms);
 
     std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) +
                       "\r\nConnection: close\r\n";
@@ -835,15 +810,15 @@ inline bool http_get_local(const std::string& host, int port, const std::string&
 
     size_t sent = 0;
     while (sent < req.size()) {
-        ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
-        if (n <= 0) { ::close(fd); return false; }
+        long long n = xep::net_send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+        if (n <= 0) { xep::net_close(fd); return false; }
         sent += (size_t)n;
     }
 
     std::string raw;
     char buf[4096];
     for (;;) {
-        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        long long n = xep::net_recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
             raw.append(buf, (size_t)n);
             if (raw.size() > 1024 * 1024) break;
@@ -851,7 +826,7 @@ inline bool http_get_local(const std::string& host, int port, const std::string&
             break;
         }
     }
-    ::close(fd);
+    xep::net_close(fd);
 
     size_t hdr_end = raw.find("\r\n\r\n");
     if (hdr_end == std::string::npos) return false;
@@ -864,23 +839,14 @@ inline bool http_get_local(const std::string& host, int port, const std::string&
 
 inline bool pid_looks_like_xe_serve(pid_t pid) {
     if (pid <= 1) return false;
-    if (::kill(pid, 0) != 0) return false;
-    std::ifstream comm("/proc/" + std::to_string(pid) + "/comm");
-    std::string name;
-    if (std::getline(comm, name) && name.find("xe-serve") != std::string::npos) return true;
-    std::ifstream cmd("/proc/" + std::to_string(pid) + "/cmdline");
-    std::string line((std::istreambuf_iterator<char>(cmd)), std::istreambuf_iterator<char>());
-    return line.find("xe-serve") != std::string::npos;
+    if (!xep::process_alive(pid)) return false;
+    return xep::process_image_contains(pid, "xe-serve");
 }
 
 inline std::string resolve_self_exe(const char* argv0) {
-    char buf[4096];
-    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) {
-        buf[n] = '\0';
-        return std::string(buf);
-    }
-    return argv0 ? std::string(argv0) : std::string("xe-serve");
+    std::string exe = xep::self_exe_path();
+    if (!exe.empty()) return exe;
+    return argv0 ? std::string(argv0) : std::string(xep::kExeName);
 }
 
 inline void print_harness_list() {
@@ -892,8 +858,9 @@ inline void print_harness_list() {
                 "  xe-serve agent claude --model /path/to/model\n"
                 "  xe-serve agent codex  --model /path/to/model\n"
                 "  xe-serve agent cline  --port 8000\n"
-                "  eval \"$(xe-serve env openai --port 8000)\"\n"
-                "  xe-serve stop --port 8000\n");
+                "  %s\n"
+                "  xe-serve stop --port 8000\n",
+                xep::shell_eval_hint());
 }
 
 inline int run_stop_subcommand(int argc, char** argv) {
@@ -935,7 +902,7 @@ inline int run_stop_subcommand(int argc, char** argv) {
     for (const auto& pf : pidfiles) {
         if (!fs::is_regular_file(pf)) {
             if (!stop_all) {
-                std::fprintf(stderr, "[xe-serve] No managed agent server pidfile found at %s\n", pf.c_str());
+                std::fprintf(stderr, "[xe-serve] No managed agent server pidfile found at %s\n", pf.string().c_str());
                 return 1;
             }
             continue;
@@ -948,21 +915,21 @@ inline int run_stop_subcommand(int argc, char** argv) {
             std::error_code ec;
             fs::remove(pf, ec);
             if (!stop_all) {
-                std::fprintf(stderr, "[xe-serve] Stale pidfile removed (%s)\n", pf.c_str());
+                std::fprintf(stderr, "[xe-serve] Stale pidfile removed (%s)\n", pf.string().c_str());
                 return 0;
             }
             continue;
         }
-        ::kill(pid, SIGTERM);
+        xep::process_terminate(pid);
         bool dead = false;
         for (int t = 0; t < 50; ++t) {
-            if (::kill(pid, 0) != 0 && errno == ESRCH) { dead = true; break; }
+            if (!xep::process_alive(pid)) { dead = true; break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         std::error_code ec;
         fs::remove(pf, ec);
         std::printf("[xe-serve] Stopped server pid=%lld (%s)%s\n",
-                    (long long)pid, pf.filename().c_str(), dead ? "" : " (SIGTERM sent, still shutting down)");
+                    (long long)pid, pf.filename().string().c_str(), dead ? "" : " (terminate sent, still shutting down)");
         ++stopped;
     }
     if (stop_all && stopped == 0) {
@@ -1285,6 +1252,7 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
             "--kv-dtype", kv_dtype,
         };
         if (!served_model_name.empty()) { srv_args.push_back("--served-model-name"); srv_args.push_back(served_model_name); }
+        if (!api_key.empty()) { srv_args.push_back("--api-key"); srv_args.push_back(api_key); }
         if (!kernels_dir.empty()) { srv_args.push_back("--kernels"); srv_args.push_back(kernels_dir); }
         if (chosen_tp > 1) { srv_args.push_back("--tp"); srv_args.push_back(std::to_string(chosen_tp)); }
         else if (device_idx > 0) { srv_args.push_back("--device"); srv_args.push_back(std::to_string(device_idx)); }
@@ -1316,34 +1284,15 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
             std::printf("\n");
         } else {
             const std::string rdir = runtime_dir();
-            std::error_code ec;
-            fs::create_directories(rdir, ec);
-            ::chmod(rdir.c_str(), 0700);
+            xep::make_dirs_private(rdir);
             const std::string pfile = pidfile_path(port);
             const std::string lfile = logfile_path(port);
 
-            pid_t child = ::fork();
+            if (!api_key.empty()) xep::set_env("XE_SERVE_API_KEY", api_key.c_str());
+            pid_t child = xep::spawn_detached(srv_args, lfile);
             if (child < 0) {
-                std::fprintf(stderr, "Error: fork() failed: %s\n", std::strerror(errno));
+                std::fprintf(stderr, "Error: failed to start detached xe-serve (log: %s)\n", lfile.c_str());
                 return 1;
-            }
-            if (child == 0) {
-                ::setsid();
-                int devnull = ::open("/dev/null", O_RDONLY);
-                if (devnull >= 0) { ::dup2(devnull, STDIN_FILENO); if (devnull > 2) ::close(devnull); }
-                int logfd = ::open(lfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-                if (logfd >= 0) {
-                    ::dup2(logfd, STDOUT_FILENO);
-                    ::dup2(logfd, STDERR_FILENO);
-                    if (logfd > 2) ::close(logfd);
-                }
-                if (!api_key.empty()) ::setenv("XE_SERVE_API_KEY", api_key.c_str(), 1);
-                std::vector<char*> cargv;
-                cargv.reserve(srv_args.size() + 1);
-                for (auto& s : srv_args) cargv.push_back(s.data());
-                cargv.push_back(nullptr);
-                ::execv(self_exe.c_str(), cargv.data());
-                _exit(127);
             }
 
             {
@@ -1351,7 +1300,7 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                 std::ofstream ofs(tmp, std::ios::trunc);
                 ofs << (long long)child << "\n";
                 ofs.close();
-                ::rename(tmp.c_str(), pfile.c_str());
+                xep::replace_file(tmp, pfile);
             }
 
             std::fprintf(stderr, "[agent] Started detached xe-serve (pid=%lld, port=%d, max_seq=%d, log=%s)\n",
@@ -1360,9 +1309,7 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
 
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
             while (std::chrono::steady_clock::now() < deadline) {
-                int wstatus = 0;
-                pid_t wr = ::waitpid(child, &wstatus, WNOHANG);
-                if (wr == child || (::kill(child, 0) != 0 && errno == ESRCH)) {
+                if (!xep::process_alive(child)) {
                     std::fprintf(stderr, "Error: Spawned xe-serve exited early. Check log: %s\n", lfile.c_str());
                     std::error_code rec;
                     fs::remove(pfile, rec);
@@ -1441,25 +1388,23 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
     if (dry_run) {
         std::string exports = format_env_exports(plan);
         std::fwrite(exports.data(), 1, exports.size(), stdout);
-        std::printf("exec");
-        for (const auto& a : plan.argv) std::printf(" %s", shell_single_quote(a).c_str());
+        std::printf("%s", xep::kExecPrefix);
+        for (const auto& a : plan.argv) std::printf(" %s", xep::shell_quote(a).c_str());
         std::printf("\n");
         return 0;
     }
 
-    // Apply env mutations and exec the harness directly.
-    for (const auto& u : plan.unset_env) ::unsetenv(u.c_str());
-    for (const auto& kv : plan.set_env) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+    // Apply env mutations and run the harness. On Windows the process image cannot be replaced, so
+    // the harness always runs as a child and its exit code is propagated.
+    for (const auto& u : plan.unset_env) xep::unset_env(u.c_str());
+    for (const auto& kv : plan.set_env) xep::set_env(kv.first.c_str(), kv.second.c_str());
 
-    std::vector<char*> cargv;
-    cargv.reserve(plan.argv.size() + 1);
-    for (auto& a : plan.argv) cargv.push_back(a.data());
-    cargv.push_back(nullptr);
-
-    ::execvp(cargv[0], cargv.data());
-    std::fprintf(stderr, "Error: Failed to exec '%s': %s (is '%s' installed and in PATH?)\n",
-                 cargv[0], std::strerror(errno), cargv[0]);
-    return 127;
+    const int rc = xep::exec_wait(plan.argv, /*inherit_io=*/true);
+    if (rc == 127) {
+        std::fprintf(stderr, "Error: Failed to start '%s' (is it installed and in PATH?)\n",
+                     plan.argv.empty() ? "" : plan.argv[0].c_str());
+    }
+    return rc;
 }
 
 inline int run_agent_subcommand(int argc, char** argv, ProbeGpusFn probe_gpus) {

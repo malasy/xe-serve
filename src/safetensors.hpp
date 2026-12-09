@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "platform.hpp"
+
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -23,7 +25,7 @@ struct TensorView {
 class SafetensorsStore {
     struct MappedFile {
         std::string path;
-        int fd = -1;
+        xep::fd_t fd = xep::kInvalidFd;
         void* base = nullptr;
         size_t size = 0;
     };
@@ -59,7 +61,7 @@ public:
         void upload(const SafetensorsStore& st, const TensorView& tv, void* dst_dev);
 
     private:
-        struct Fds { int dir = -1, buf = -1; };
+        struct Fds { xep::fd_t dir = xep::kInvalidFd, buf = xep::kInvalidFd; };
         static constexpr size_t kIoAlign = 4096;
         static constexpr size_t kStageCap = kChunkBytes + kIoAlign;
 

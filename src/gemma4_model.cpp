@@ -9,6 +9,7 @@
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_prefix_cache.hpp" // Q4PrefixCache::select_budget_bytes: one host-RAM budget rule for both Tier-2 caches
+#include "platform.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>

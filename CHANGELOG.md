@@ -205,6 +205,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+### Added
+- **Windows (MSVC) support without a second code base:** `src/platform.hpp` now holds a POSIX implementation and a Win32 implementation of the same primitives, selected by `_WIN32` at build time, and `src/` has exactly one implementation per platform: Winsock2 sockets with POSIX `errno` translation, positional reads on overlapped file handles, read-only file mappings, `_aligned_malloc`/`_aligned_free`, `VirtualLock`, `GlobalMemoryStatusEx`, `CreateProcess` spawn/exec/terminate, `_putenv_s`, `_popen`, `%LOCALAPPDATA%` runtime/cache directories, and PowerShell-shaped `env` / `--dry-run` output. Linux keeps its `mlock`/`RLIMIT_MEMLOCK` bootstrap, `madvise` hints, `XDG_*` directories, `fork`/`execvp` and `sh` output unchanged.
+- **`build.ps1`:** Windows build entry point. Locates VS 2022 and its bundled CMake, configures `build-win\` (VS 17 2022 x64), builds `Release` **and** installs the AOT kernel packs, so one command yields a runnable tree. `-Package` stages a release tree and zips it: `build-win\dist\xe-serve-v<version>-win64.zip` holds `xe-serve.exe`, `ze_loader.dll`, the four app-local MSVC runtime DLLs, all 75 kernel files, `start.ps1` and `LICENSE` (~28 MiB compressed), so extracting it is the whole installation; it rebuilds only an absent executable or kernel pack. The script runs under Windows PowerShell 5.1 and PowerShell 7. Linux keeps `./install.sh` and `cmake --build build -j` as before.
+- **Kernel packs on Windows come from the release, not from ocloc:** `build.ps1` reads `KERNEL_PACK_VERSION`, `KERNELS_SHA256` and `KERNEL_STEMS` from `install.sh`, downloads the pinned `xe-serve-kernels-<tag>.tar.gz` into `build-win\` and extracts it into `build-win\kernels\`. The archive is the download cache: when it is already present (and its SHA-256 still matches) it is only re-extracted, so deleting `build-win\kernels\` costs nothing and `-Clean` keeps both. A corrupted archive is detected by its hash and re-downloaded. The engine finds `build-win\kernels\` as the parent of the executable's folder, so `serve` needs no `--kernels` flag. No Python or Intel oneAPI install is needed on Windows, and the Linux pack is used unchanged (the AOT binaries are driver/ABI artifacts, not host-OS artifacts). `kernels/build_all.sh` stays byte-identical to `main` and remains the only kernel compiler.
+- **Native shell output for `env` and `--dry-run`:** on Windows `xe-serve env <harness>` emits `$env:K = 'V'` / `Remove-Item Env:K` and `--dry-run` prints `&`, so both can be pasted straight into PowerShell; on Linux they stay `export`/`unset` and `exec`.
+- **`docs/WINDOWS-PORT.md`:** the port's design (platform layer, POSIX → Win32 mapping, key decisions), per-file changes, build entry points, measured results and known platform differences.
+
+### Changed
+- **`build.ps1` builds the executable and fetches kernels by default, and packages incrementally:** the `-Kernels` switch is gone. A bare `.\build.ps1` compiles `xe-serve.exe` and then unpacks the 25 AOT kernel modules from the pinned release archive, so one command produces a runnable tree. `-Package` only adds staging, and rebuilds an executable or fetches a kernel archive that is absent instead of packaging around it. A failed download or SHA-256 mismatch fails closed with both remedies (retry, or drop the official tarball into `build-win\`).
+- **Kernel directory discovery requires actual modules:** `resolve_kernel_dir` (shared by both platforms) now accepts a candidate `kernels/` directory only when it holds at least one `.bin` or `.spv` module, instead of any directory named `kernels`. A checkout keeps OpenCL sources in `kernels/`, so a Windows build tree that stores its pack in `build-win\kernels\` is found instead, and a source-only candidate can no longer be selected and fail later with `no compatible AOT (.bin) or SPIR-V (.spv) kernel module found`.
+
+### Fixed
+- **Three C4267 warnings in `src/qwen3_hybrid_model.cpp`:** the Qwen3 `--tp` all-gather passed `size_t` event-slot indices to `L0Runtime::copy_event(uint32_t)`; the indices are now narrowed explicitly at the three call sites.
+
+### Verified on 1x Arc B580 (Windows 11, MSVC 19.44, Level Zero SDK 1.33.1)
+- Clean Release build (`0` errors, `0` new warnings) and `--list-devices` reports `bmg_g21` / `11.60 GiB`.
+- `Qwen4-35B-A3B-XeBit4.3` + `ngram_lm4_row128.bin`: `inspect` matches the Linux census (18.19 GiB, `4.2931 bpw`); weights load in `6.22 s`; PLE 9.54 GiB at `mmap-fast`; MoE `full pinned mirror (13.55 GiB), no tier-3 reads`.
+- Serial decode **`44.06 tok/s`** (`44.20/44.34` across repeats) matching the documented B580 `39–44 tok/s` plain range; greedy `--print-tokens` output is **identical across 3 runs**.
+- **MTP speculative decoding (`--mtp-weights qwen4_mtp_1207_xebit4.safetensors`): bit-exact against serial greedy (`ndiff = 0`)** on three prompt families up to 159 tokens. `K=2` reaches **`83.48 tok/s`** (`1.38x` over serial's `60.35`) on code at a `78.0%` accept rate; `K=3` reaches `1.35x`. Landed on HTTP too: `/v1/capabilities` reports `drafter = mtp`, `xe_serve_spec_*_tokens_total` accumulate, and SSE streaming coexists with speculation.
+- `3,232`-token prompt prefill **`2,127.3 tok/s`**; prefix cache `matched=36` cutting prefill `233.7 ms -> 10.8 ms`.
+- Vision path loads `Qwen4 ViT (27L, D=1152, out=2048)` and decodes at `41.71 tok/s`.
+- HTTP: `/health`, `/v1/models`, `/v1/capabilities`, `/metrics`, non-stream and SSE `/v1/chat/completions`, Anthropic `/v1/messages`, 4-way `--max-concurrent 4` (`kv_pool_exhausted_total = 0`), and `--idle-exit` shutdown with exit code `0`.
+- Not tested: DFlash / DFlash-2 speculation, `--tp`/`--pp`, NVMe PLE (`--ngram-residency nvme`) and MoE tier-3 reads, `agent`/`addon` child-process paths.
+
 ## [0.12.0] - 2026-12-09
 
 > **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
@@ -223,6 +247,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **BF16 split-KV attention stage-2 reduce:** unroll complete 16-split blocks while preserving the original split order and bit-identical output. The kernel microbenchmark improved `18.645 -> 5.312 µs` (`3.51×`, `ndiff = 0`), and the rebuilt AOT pack keeps `0 B` spills on both `bmg_g21` and `bmg_g31`.
 
 ---
+
 
 ## [0.11.1] - 2026-12-09
 

@@ -11,6 +11,7 @@
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_adaptive_k.hpp"
+#include "platform.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -5514,7 +5515,6 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 // =========================================================================
 // GPU LRU routed-expert cache (--moe-cache-slots)
 // =========================================================================
-
 VramBreakdown Qwen4Engine::vram_breakdown(int device_idx, uint64_t vision_vram_bytes, uint64_t drafter_vram_bytes) const {
     VramBreakdown b;
     b.device_idx = device_idx;

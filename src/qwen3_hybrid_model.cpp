@@ -2080,7 +2080,7 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
     const size_t copies = tp_.copies.size();
     for (auto* e : ranks) {
         if (e->tp_.copies.size() != copies) throw std::logic_error("Qwen3 TP gather schedule mismatch");
-        for (size_t i = 0; i < 2 * copies; ++i) e->l0_.event_host_reset(e->l0_.copy_event(i));
+        for (size_t i = 0; i < 2 * copies; ++i) e->l0_.event_host_reset(e->l0_.copy_event((uint32_t)i));
     }
     try {
         for (size_t r = 0; r < ranks.size(); ++r) ranks[r]->l0_.submit_recorded(lists[r]);
@@ -2090,9 +2090,9 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
             for (auto* e : ranks) {
                 auto& rt = e->l0_;
                 const auto& c = e->tp_.copies[i];
-                auto ready = rt.copy_event(2 * i);
+                auto ready = rt.copy_event((uint32_t)(2 * i));
                 ze_check(zeCommandListAppendMemoryCopy(rt.copy_cl_, c.dst, c.src, c.bytes,
-                                                       rt.copy_event(2 * i + 1), 1, &ready),
+                                                       rt.copy_event((uint32_t)(2 * i + 1)), 1, &ready),
                          "Qwen3 BCS all-gather");
             }
         }

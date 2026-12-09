@@ -6,8 +6,8 @@ Standalone C++20 Level-Zero inference engine with custom 0-spill Xe2 (Battlemage
 
 ## Repo map
 
-- `src/` — Engine, Level-Zero runtime (`l0_runtime.*`), model engines (`qwen4_model.*`, `qwen3_hybrid_model.*`, `gemma4_model.*`, `inkling2_model.*`, `llama_model.*`), HTTP protocols (`http_server.*`, `anthropic_api.hpp`, `responses_api.hpp`, `proto_common.hpp`), prefix cache (`qwen4_prefix_cache.hpp`), loop adapter (`qwen4_loop_adapter.hpp`), harness launcher (`agent_launcher.hpp`).
-- `kernels/` — OpenCL C sources + AOT packs (`*_bmg_g21.bin`, `*_bmg_g31.bin`, `*.spv`) built via `kernels/build_all.sh`.
+- `src/` — Engine, Level-Zero runtime (`l0_runtime.*`), model engines (`qwen4_model.*`, `qwen3_hybrid_model.*`, `gemma4_model.*`, `inkling2_model.*`, `llama_model.*`), HTTP protocols (`http_server.*`, `anthropic_api.hpp`, `responses_api.hpp`, `proto_common.hpp`), prefix cache (`qwen4_prefix_cache.hpp`), loop adapter (`qwen4_loop_adapter.hpp`), harness launcher (`agent_launcher.hpp`), platform layer (`platform.hpp` — POSIX + Win32, selected by `_WIN32`).
+- `kernels/` — OpenCL C sources + AOT packs (`*_bmg_g21.bin`, `*_bmg_g31.bin`, `*.spv`) built via `kernels/build_all.sh` on Linux; the Windows port does not compile them and installs the same SHA-256-verified release pack that `install.sh` pins into `build-win\kernels\`.
 - `tools/` — `xe_release_bench.py` (cross-release real-sampling before/after benchmark & Markdown comparison report), `xe_census.py` (unified safetensors/GGUF effective-bpw census & fit table), `convert_ngram_lm4.py`, `quantize_gemma4_12b_xebit4.py` (dense `gemma-4-12B-it` BF16 -> `XeBit4` with `--gptq`).
 - `docs/` — `AGENT-UPGRADE-v0.5.0.md` to `AGENT-UPGRADE-v0.14.0.md` (per-version upgrade guides & checklists), `HARDWARE-SETUP-GUIDE.md`, `QUANTIZATION-TIERS.md` (4-tier ladder & GPU picker), `BENCHMARKS.md`, `DRAFTING-ARCHITECTURE.md`, `CASCADIA.md` (when to use open-source Cascadia, shared vs separate files, planned Cascadia-side adapter; OSS `labscommunity/cascadia` only).
 - `tests/` — `audit_static.py` (12 static gates), `cpu_suites.py` (the GPU-free suite list CI runs; add every new `test_*.cpp` / `test_*.py` there, CI-wiring gate fails otherwise), `release_smoke_matrix.py`, unit tests (`test_*.cpp`), `test_tool_calling.py`.
@@ -22,6 +22,21 @@ Requires `intel-level-zero-gpu`, `libze1`, `libze-dev`, `cmake`, `g++` (C++20).
 cmake --build build -j              # incremental C++ rebuild
 ./kernels/build_all.sh              # rebuild all AOT kernel packs + enforce 0-spill gate (needs ocloc)
 ```
+
+## Setup & build (Windows / MSVC)
+
+Same source tree; the platform is chosen at compile time (`_WIN32`). Requires VS 2022 with the C++ workload,
+CMake 3.20+, Intel Level Zero SDK (`-LevelZeroRoot` / `%LEVEL_ZERO_ROOT%` when not under
+`C:\Program Files\LevelZeroSDK`). See [`docs/WINDOWS-PORT.md`](docs/WINDOWS-PORT.md) for platform semantics.
+
+```powershell
+.\build.ps1                         # configure build-win\, compile Release + download/extract the released AOT kernel pack into build-win\kernels\
+.\build.ps1 -Package                # stage build-win\dist\xe-serve-v<ver>-win64.zip (rebuilds only what is missing)
+.\build-win\Release\xe-serve.exe serve --model <dir>
+```
+
+Never make the Windows path the only one: `install.sh`, `cmake --build build` and `kernels/build_all.sh` must keep
+working unchanged.
 
 ## Quick Card Picker (Out-of-the-Box Recommendations — `v0.14.0`)
 

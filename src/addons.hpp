@@ -6,9 +6,7 @@
 // Serving never touches the network. A missing add-on is an error that names the install command.
 #include "json_mini.hpp"
 #include "qwen4_loop_adapter.hpp" // sha256_file_hex, load_qwen4_loop_bundle_host
-
-#include <sys/wait.h>
-#include <unistd.h>
+#include "platform.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -81,8 +79,7 @@ inline bool known_loop_sha(const std::string& sha) {
 inline fs::path addons_root() {
     if (const char* e = std::getenv("XE_SERVE_ADDONS"); e && *e) return fs::path(e);
     if (const char* x = std::getenv("XDG_DATA_HOME"); x && *x) return fs::path(x) / "xe-serve" / "addons";
-    const char* h = std::getenv("HOME");
-    return fs::path(h && *h ? h : ".") / ".local" / "share" / "xe-serve" / "addons";
+    return fs::path(xep::local_appdata()) / "xe-serve" / "addons";
 }
 
 // Where a bare flag looks, in order: the install folder, then a folder beside the checkpoint
@@ -205,20 +202,10 @@ inline int run_hf_download(const AddonSpec& a, const fs::path& dest) {
         std::vector<std::string> args = {prog, "download", a.repo};
         for (const auto& f : a.files) args.push_back(f.path);
         args.insert(args.end(), {"--revision", a.revision, "--local-dir", dest.string()});
-        std::vector<char*> argv;
-        for (auto& s : args) argv.push_back(s.data());
-        argv.push_back(nullptr);
         std::fflush(stdout); // keep [addon] lines ahead of the child's output
-        pid_t pid = fork();
-        if (pid < 0) return 1;
-        if (pid == 0) {
-            execvp(argv[0], argv.data());
-            _exit(127); // not on PATH: try the next program name
-        }
-        int status = 0;
-        waitpid(pid, &status, 0);
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) continue;
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        const int rc = xep::exec_wait(args, /*inherit_io=*/true);
+        if (rc == 127) continue; // not on PATH: try the next program name
+        return rc;
     }
     std::fprintf(stderr, "addon install needs the Hugging Face CLI: pip install -U \"huggingface_hub[cli]\"\n");
     return 2;
@@ -227,16 +214,16 @@ inline int run_hf_download(const AddonSpec& a, const fs::path& dest) {
 inline int install(const AddonSpec& a) {
     const fs::path dest = addons_root() / a.dir_name;
     fs::create_directories(dest);
-    std::printf("[addon] %s: %s@%.7s (license: %s) -> %s\n", a.name, a.repo, a.revision, a.license, dest.c_str());
+    std::printf("[addon] %s: %s@%.7s (license: %s) -> %s\n", a.name, a.repo, a.revision, a.license, dest.string().c_str());
     if (int rc = run_hf_download(a, dest); rc != 0) return rc;
     for (const auto& f : a.files) {
         const fs::path p = dest / f.path;
         if (!fs::is_regular_file(p)) {
-            std::fprintf(stderr, "[addon] missing after download: %s\n", p.c_str());
+            std::fprintf(stderr, "[addon] missing after download: %s\n", p.string().c_str());
             return 1;
         }
         if (f.sha256 && sha256_file_hex(p.string()) != f.sha256) {
-            std::fprintf(stderr, "[addon] SHA-256 mismatch on %s (expected %s); file removed\n", p.c_str(), f.sha256);
+            std::fprintf(stderr, "[addon] SHA-256 mismatch on %s (expected %s); file removed\n", p.string().c_str(), f.sha256);
             fs::remove(p);
             return 1;
         }
@@ -290,7 +277,7 @@ inline int run_addon_subcommand(int argc, char** argv) {
         const fs::path dest = addons_root() / a.dir_name;
         std::error_code ec;
         const auto n = fs::remove_all(dest, ec);
-        std::printf("[addon] %s: removed %ju entries from %s\n", a.name, (uintmax_t)n, dest.c_str());
+        std::printf("[addon] %s: removed %ju entries from %s\n", a.name, (uintmax_t)n, dest.string().c_str());
         return ec ? 1 : 0;
     }
     std::fprintf(stderr, "addon: unknown verb %s\n", verb.c_str());

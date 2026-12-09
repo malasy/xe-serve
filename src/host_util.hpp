@@ -3,6 +3,8 @@
 
 #pragma once
 // Small host-side utilities shared by the model loaders.
+#include "platform.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,14 +21,10 @@ inline uint16_t f32_to_bf16_rn(float f) {
     return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
 }
 
-// MemAvailable from /proc/meminfo, in bytes. 0 when the field is missing.
+// MemAvailable, in bytes. 0 when unavailable. Delegates to the platform layer so the
+// same source builds on POSIX (/proc/meminfo) and Win32 (query from the OS).
 inline uint64_t mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
+    return xep::mem_available_bytes();
 }
 
 } // namespace xe2

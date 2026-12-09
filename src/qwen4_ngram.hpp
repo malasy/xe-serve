@@ -42,7 +42,6 @@
 #include <cstring>
 #include <cerrno>
 #include <exception>
-#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <condition_variable>
@@ -53,12 +52,12 @@
 #include <utility>
 #include <stdexcept>
 #include <string>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+#include "platform.hpp"
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #if defined(__AVX512F__) || defined(__AVX2__) || ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)))
 #include <immintrin.h>
 #endif
@@ -235,10 +234,10 @@ public:
     ~Qwen4NgramTable() { close(); }
 
     void close() {
-        if (mapped_ && mapped_ != MAP_FAILED) {
-            if (mlocked_ && mlocked_bytes_ > 0) munlock(mapped_, mlocked_bytes_);
+        if (mapped_) {
+            if (mlocked_ && mlocked_bytes_ > 0) xep::mem_unlock(mapped_, mlocked_bytes_);
             mlocked_bytes_ = 0;
-            munmap(mapped_, mapped_size_);
+            xep::file_munmap(mapped_, mapped_size_);
         }
         mapped_ = nullptr;
         data_ = nullptr;
@@ -252,18 +251,12 @@ public:
         table_bytes_ = 0;
         residency_mode_label_ = "none";
         nvme_reads_.store(0, std::memory_order_relaxed);
-        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+        if (fd_buf_ != xep::kInvalidFd) { xep::file_close(fd_buf_); fd_buf_ = xep::kInvalidFd; }
+        if (fd_ != xep::kInvalidFd) { xep::file_close(fd_); fd_ = xep::kInvalidFd; }
     }
 
     static size_t read_mem_available_bytes() {
-        std::ifstream f("/proc/meminfo");
-        std::string key;
-        size_t val_kb = 0;
-        std::string unit;
-        while (f >> key >> val_kb >> unit) {
-            if (key == "MemAvailable:") return val_kb * 1024ULL;
-        }
-        return 0;
+        return xep::mem_available_bytes();
     }
 
     static Qwen4NgramResidency parse_residency(const std::string& s) {
@@ -302,11 +295,11 @@ public:
 
     // Reads and validates the header of `path` (magic, version 1|2, format, head_dim, row_bytes, head counts).
     // Throws std::runtime_error (fail-closed) on anything it does not recognise.
-    static ParsedHeader read_header(int fd, const std::string& path) {
+    static ParsedHeader read_header(xep::fd_t fd, const std::string& path) {
         union { Qwen4NgramHeader v1; Qwen4NgramHeaderV2 v2; } raw;
         std::memset(&raw, 0, sizeof(raw));
-        ssize_t n = ::pread(fd, &raw, sizeof(raw), 0);
-        if (n < (ssize_t)sizeof(Qwen4NgramHeader)) {
+        long long n = xep::file_pread(fd, &raw, sizeof(raw), 0);
+        if (n < (long long)sizeof(Qwen4NgramHeader)) {
             throw std::runtime_error("Qwen4NgramTable: failed to read header: " + path);
         }
         if (std::memcmp(raw.v1.magic, "XE4NGR1\0", 8) != 0 || (raw.v1.version != 1 && raw.v1.version != 2)) {
@@ -321,7 +314,7 @@ public:
             for (int i = 0; i < 16; ++i) { h.vocab_sizes[i] = raw.v1.vocab_sizes[i]; h.offsets[i] = raw.v1.offsets[i]; }
             std::memcpy(h.reserved, raw.v1.reserved, sizeof(h.reserved));
         } else {
-            if (n < (ssize_t)sizeof(Qwen4NgramHeaderV2)) {
+            if (n < (long long)sizeof(Qwen4NgramHeaderV2)) {
                 throw std::runtime_error("Qwen4NgramTable: truncated v2 header: " + path);
             }
             h.format = raw.v2.format; h.head_dim = raw.v2.head_dim; h.row_bytes = raw.v2.row_bytes;
@@ -367,11 +360,11 @@ public:
 
     // Lightweight header-only format probe for non-zero TP ranks (avoids mapping the 10-30 GiB table).
     static Qwen4NgramFormat peek_format(const std::string& path) {
-        int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
+        xep::fd_t fd = xep::file_open_read(path.c_str());
+        if (fd == xep::kInvalidFd) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
         ParsedHeader h;
-        try { h = read_header(fd, path); } catch (...) { ::close(fd); throw; }
-        ::close(fd);
+        try { h = read_header(fd, path); } catch (...) { xep::file_close(fd); throw; }
+        xep::file_close(fd);
         return static_cast<Qwen4NgramFormat>(h.format);
     }
 
@@ -379,11 +372,11 @@ public:
 
     // Header-only geometry probe.
     static Geometry peek_geometry(const std::string& path) {
-        int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
+        xep::fd_t fd = xep::file_open_read(path.c_str());
+        if (fd == xep::kInvalidFd) throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
         ParsedHeader h;
-        try { h = read_header(fd, path); } catch (...) { ::close(fd); throw; }
-        ::close(fd);
+        try { h = read_header(fd, path); } catch (...) { xep::file_close(fd); throw; }
+        xep::file_close(fd);
         return {h.num_heads, h.heads_per_ngram, h.head_dim};
     }
 
@@ -426,12 +419,12 @@ public:
         }
         Qwen4NgramResidency req_mode = parse_residency(rmode);
 
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) {
+        fd_ = xep::file_open_read(path.c_str());
+        if (fd_ == xep::kInvalidFd) {
             throw std::runtime_error("Qwen4NgramTable: failed to open " + path);
         }
-        struct stat st{};
-        if (fstat(fd_, &st) != 0 || (size_t)st.st_size < kDataOffset) {
+        uint64_t file_bytes = 0;
+        if (!xep::file_size(fd_, file_bytes) || (size_t)file_bytes < kDataOffset) {
             close();
             throw std::runtime_error("Qwen4NgramTable: file too small: " + path);
         }
@@ -498,7 +491,7 @@ public:
             throw std::runtime_error("Fail-closed: Qwen4NgramTable byte size overflows uint64 for " + path);
         }
         uint64_t expected_bytes = kDataOffset + num_rows * (uint64_t)row_bytes;
-        if ((uint64_t)st.st_size < expected_bytes) {
+        if (file_bytes < expected_bytes) {
             close();
             throw std::runtime_error("Qwen4NgramTable: truncated file " + path);
         }
@@ -530,10 +523,11 @@ public:
                           : (head_dim == 160 ? "LM4_GLOBAL_ROW160" : "LM4_GLOBAL_ROW128");
 
         if (active_residency == Qwen4NgramResidency::NVME) {
-            // Re-open with O_DIRECT so NVMe reads bypass OS page cache completely (hard-capped RAM!)
-            int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-            if (dfd >= 0) {
-                ::close(fd_);
+            // Re-open with FILE_FLAG_NO_BUFFERING so NVMe reads bypass the OS file cache (hard-capped RAM).
+            // Keep the buffered handle so a read whose sector-rounded tail runs past EOF can fall back.
+            xep::fd_t dfd = xep::file_open_read(path.c_str(), /*direct=*/true);
+            if (dfd != xep::kInvalidFd) {
+                fd_buf_ = fd_;
                 fd_ = dfd;
                 use_o_direct_ = true;
             } else {
@@ -556,17 +550,16 @@ public:
         }
 
         mapped_size_ = (size_t)expected_bytes;
-        mapped_ = mmap(nullptr, mapped_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-        if (mapped_ == MAP_FAILED) {
-            mapped_ = nullptr;
+        mapped_ = xep::file_mmap_read(fd_, mapped_size_);
+        if (mapped_ == nullptr) {
             close();
             throw std::runtime_error("Qwen4NgramTable: mmap failed for " + path);
         }
         data_ = static_cast<const uint8_t*>(mapped_) + kDataOffset;
 
         if (active_residency == Qwen4NgramResidency::MMAP) {
-            // Demand-paged low-RAM mmap: MADV_RANDOM only, NO MADV_HUGEPAGE (avoids 2 MiB fault amp!), NO prefault, NO mlock!
-            madvise(mapped_, mapped_size_, MADV_RANDOM);
+            // Demand-paged low-RAM mapping: MADV_RANDOM only, no prefault, no lock.
+            xep::file_advise_random(mapped_, mapped_size_);
             residency_mode_label_ = "mmap-demand";
             std::fprintf(stderr,
                          "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=mmap-demand, mlock=no)\n",
@@ -575,27 +568,15 @@ public:
             return;
         }
 
-        // Full RAM residency: check RLIMIT_MEMLOCK BEFORE applying MADV_HUGEPAGE!
-        // Linux >= 6.3 strips recency bits on MADV_RANDOM VMAs (vma_has_recency() == false), and
-        // unpinned MADV_HUGEPAGE file mappings suffer synchronous 2 MiB THP fault amplification (+48 ms/step).
-        // Therefore:
-        //   - If RLIMIT_MEMLOCK allows full mlock: pin entire table in RAM + MADV_HUGEPAGE (NO MADV_RANDOM!).
-        //   - Otherwise (default 8 MiB RLIMIT_MEMLOCK): skip MADV_HUGEPAGE & 31s prefault; run demand mmap
-        //     with MADV_RANDOM + persistent worker pool (3x faster decode, 6x faster startup!).
-        struct rlimit rl{};
-        bool have_rl = (getrlimit(RLIMIT_MEMLOCK, &rl) == 0);
-        if (have_rl && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < mapped_size_ &&
-            (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > rl.rlim_cur)) {
-            struct rlimit up{rl.rlim_max, rl.rlim_max};
-            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0) rl.rlim_cur = rl.rlim_max;
-        }
-        const bool can_full_mlock = !have_rl || rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= mapped_size_;
+        // Full RAM residency. On Linux this raises RLIMIT_MEMLOCK, pins the mapping with mlock and
+        // enables huge pages; on Windows VirtualLock pins as far as the working set allows. A failed
+        // lock degrades to demand paging; the table is still correct.
         const bool force_prefault = (std::getenv("XE_FORCE_RAM_PREFAULT") != nullptr);
+        double mlock_limit_gib = -1.0;
 
-        if (can_full_mlock && mlock(mapped_, mapped_size_) == 0) {
+        if (!force_prefault && xep::mem_lock_range(mapped_, mapped_size_, &mlock_limit_gib)) {
             mlocked_ = true;
             mlocked_bytes_ = mapped_size_;
-            madvise(mapped_, mapped_size_, MADV_HUGEPAGE);
             residency_mode_label_ = "ram-pinned";
             std::fprintf(stderr, "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=ram-pinned, mlock=yes)\n",
                          path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -605,19 +586,18 @@ public:
 
         if (!force_prefault) {
             active_residency = Qwen4NgramResidency::MMAP;
-            madvise(mapped_, mapped_size_, MADV_RANDOM);
+            xep::file_advise_random(mapped_, mapped_size_);
             residency_mode_label_ = "mmap-fast";
-            double cur_gib = (have_rl && rl.rlim_cur != RLIM_INFINITY) ? ((double)rl.rlim_cur / 1073741824.0) : -1.0;
             std::fprintf(stderr,
                          "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=mmap-fast, mlock=no-rlimit[%.2f GiB]; "
-                         "set `ulimit -l unlimited` for mlock=yes)\n",
+                         "%s)\n",
                          path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),
-                         (unsigned long long)num_rows, cur_gib);
+                         (unsigned long long)num_rows, mlock_limit_gib, xep::kMlockHint);
             return;
         }
 
-        // Explicit XE_FORCE_RAM_PREFAULT=1 fallback (no MADV_HUGEPAGE when unpinned)
-        madvise(mapped_, mapped_size_, MADV_WILLNEED);
+        // Explicit XE_FORCE_RAM_PREFAULT=1 fallback (no huge pages when unpinned): touch one byte per page.
+        xep::file_advise_willneed(mapped_, mapped_size_);
         const int n_thr = 8;
         std::vector<std::thread> workers;
         size_t chunk = (mapped_size_ + n_thr - 1) / n_thr;
@@ -949,9 +929,18 @@ private:
 
     // Lemire fastrange takes the HIGH bits of the Fibonacci hash, so the full 64-bit product goes in (no pre-shift).
     // Result is < cache_slots_; a slot always maps to the same shard lock.
+    static uint64_t mul_hi_u64(uint64_t a, uint64_t b) {
+#if defined(_MSC_VER) && defined(_M_X64)
+        uint64_t hi = 0;
+        _umul128(a, b, &hi);
+        return hi;
+#else
+        return (uint64_t)(((__uint128_t)a * b) >> 64);
+#endif
+    }
     size_t cache_slot(uint64_t row_id) const {
         const uint64_t h = row_id * 0x9E3779B97F4A7C15ULL;
-        return (size_t)(((__uint128_t)h * cache_slots_) >> 64);
+        return (size_t)mul_hi_u64(h, (uint64_t)cache_slots_);
     }
 
     bool cache_decode(uint64_t row_id, uint16_t* dst) const {
@@ -971,9 +960,15 @@ private:
 
     // One pread of the whole pages covering `need` bytes at page-aligned `base`. The last page of the file may be short.
     void read_span(uint64_t base, size_t need, uint8_t* io_buf) const {
-        ssize_t got;
-        do { got = ::pread(fd_, io_buf, (size_t)page_up(need), (off_t)base); } while (got < 0 && errno == EINTR);
-        if (got < (ssize_t)need) {
+        const size_t want = (size_t)page_up(need);
+        long long got = xep::file_pread(fd_, io_buf, want, base);
+        if ((got < 0 || got < (long long)need) && fd_buf_ != xep::kInvalidFd) {
+            // Unbuffered reads require sector-aligned lengths; the sector-rounded tail can cross EOF
+            // on tables whose data section is not 4 KiB-multiple. A buffered read serves those bytes.
+            const long long b = xep::file_pread(fd_buf_, io_buf, want, base);
+            if (b > got) got = b;
+        }
+        if (got < (long long)need) {
             throw std::runtime_error("Qwen4NgramTable: NVMe pread failed (got=" + std::to_string(got) + ", need=" +
                                      std::to_string(need) + ", errno=" + std::to_string(got < 0 ? errno : 0) + ")");
         }
@@ -1039,7 +1034,8 @@ private:
         static NgramWorkerPool pool(ngram_worker_thread_count());
         return pool;
     }
-    int fd_ = -1;
+    xep::fd_t fd_ = xep::kInvalidFd;
+    xep::fd_t fd_buf_ = xep::kInvalidFd;
     void* mapped_ = nullptr;
     size_t mapped_size_ = 0;
     const uint8_t* data_ = nullptr;

@@ -68,7 +68,7 @@
 #include <sstream>
 #include <string>
 #include <type_traits>
-#include <unistd.h>
+#include "platform.hpp"
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -117,11 +117,9 @@ static std::string resolve_kernel_dir(const std::string& requested, bool explici
         return requested;
     }
     if (fs::is_directory("kernels")) return "kernels";
-    char exe_buf[4096];
-    ssize_t len = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
-    if (len > 0) {
-        exe_buf[len] = '\0';
-        fs::path exe_dir = fs::path(exe_buf).parent_path();
+    const std::string exe_path = xep::self_exe_path();
+    if (!exe_path.empty()) {
+        fs::path exe_dir = fs::path(exe_path).parent_path();
         fs::path c1 = exe_dir / "kernels";
         if (fs::is_directory(c1)) return c1.string();
         fs::path c2 = exe_dir.parent_path() / "kernels";
@@ -6352,19 +6350,19 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--dflash-vocab-map") dflash_vocab_map = next_val(a, i);
         else if (a == "--draft-k") { draft_k = parse_int(a, next_val(a, i)); set_draft_k = true; }
         else if (a == "--ngram-table") ngram_table_path = next_val(a, i);
-        else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
-        else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
+        else if (a == "--ngram-residency") xep::set_env("XE_NGRAM_RESIDENCY", next_val(a, i).c_str());
+        else if (a == "--ngram-cache-mb") xep::set_env("XE_NGRAM_CACHE_MB", next_val(a, i).c_str());
         else if (a == "--mtp-k") mtp_k = parse_int(a, next_val(a, i));
         else if (a == "--mtp-model") mtp_model_dir = next_val(a, i);
         else if (a == "--mtp-weights") {
             std::string mp = next_val(a, i);
-            setenv("XE_MTP_WEIGHTS", mp.c_str(), 1);
+            xep::set_env("XE_MTP_WEIGHTS", mp.c_str());
         }
         else if (a == "--lora") {
             std::string lp = next_val(a, i);
-            setenv("XE_LORA", lp.c_str(), 1);
+            xep::set_env("XE_LORA", lp.c_str());
         }
-        else if (a == "--lora-scale") setenv("XE_LORA_SCALE", next_val(a, i).c_str(), 1);
+        else if (a == "--lora-scale") xep::set_env("XE_LORA_SCALE", next_val(a, i).c_str());
         else if (a == "--verify-w4a8") verify_w4a8 = true;
         else if (a == "--dpas-m1") dpas_m1 = true;
         else if (a == "--bench-depth") bench_depth = parse_int(a, next_val(a, i));
@@ -6384,13 +6382,13 @@ static int run_main(int argc, char** original_argv) {
             else repl_mode = true;
         }
         else if (a == "--system") system_text = next_val(a, i);
-        else if (a == "--bf16-hc") setenv("XE_BF16_HC", "1", 1);
-        else if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
-        else if (a == "--no-bf16-hc") unsetenv("XE_BF16_HC");
-        else if (a == "--bf16-lmh" || a == "--no-int8-lm-head") { setenv("XE_BF16_LMH", "1", 1); unsetenv("XE_INT8_LMH"); }
-        else if (a == "--no-bf16-lmh") unsetenv("XE_BF16_LMH");
-        else if (a == "--int8-lm-head") { setenv("XE_INT8_LMH", "1", 1); unsetenv("XE_BF16_LMH"); }
-        else if (a == "--no-mtp") setenv("XE_NO_MTP", "1", 1);
+        else if (a == "--bf16-hc") xep::set_env("XE_BF16_HC", "1");
+        else if (a == "--bf16-head") { xep::set_env("XE_BF16_LMH", "1"); xep::set_env("XE_BF16_HC", "1"); }
+        else if (a == "--no-bf16-hc") xep::unset_env("XE_BF16_HC");
+        else if (a == "--bf16-lmh" || a == "--no-int8-lm-head") { xep::set_env("XE_BF16_LMH", "1"); xep::unset_env("XE_INT8_LMH"); }
+        else if (a == "--no-bf16-lmh") xep::unset_env("XE_BF16_LMH");
+        else if (a == "--int8-lm-head") { xep::set_env("XE_INT8_LMH", "1"); xep::unset_env("XE_BF16_LMH"); }
+        else if (a == "--no-mtp") xep::set_env("XE_NO_MTP", "1");
         else if (a == "--vram-cap") {
             // Strict: NaN used to pass `<= 0.0` and then vanish inside atof(), "8garbage" was accepted by
             // std::stod without a full-consumption check, and "1e400" threw out_of_range instead of a message.
@@ -6400,7 +6398,7 @@ static int run_main(int argc, char** original_argv) {
             // Hand XE_VRAM_CAP_GIB a normalised form so the L0Runtime re-parse cannot differ from this one.
             char cap_txt[64];
             std::snprintf(cap_txt, sizeof(cap_txt), "%.6g", cap_gib);
-            setenv("XE_VRAM_CAP_GIB", cap_txt, 1);
+            xep::set_env("XE_VRAM_CAP_GIB", cap_txt);
         }
         else if (a == "--vram-reserve-mb") vram_reserve_arg = next_val(a, i);
         else if (a == "--prefix-cache") { prefix_cache_enabled = true; prefix_cache_asked = true; if (prefix_cache_mb == 0) prefix_cache_mb = -1; }
@@ -6922,14 +6920,14 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         if (!dflash2_dir.empty() && !xe2::env_flag_on("XE_NO_MTP")) {
-            setenv("XE_NO_MTP", "1", 1);
+            xep::set_env("XE_NO_MTP", "1");
         }
         if (mtp_k == 0 && !(mtp_weights_cli && mtp_weights_cli[0] != '\0') && !xe2::env_flag_on("XE_NO_MTP")) {
-            setenv("XE_NO_MTP", "1", 1);
+            xep::set_env("XE_NO_MTP", "1");
         }
     }
     if (qwen4_moe_type && !dflash_dir.empty() && !xe2::env_flag_on("XE_NO_MTP")) {
-        setenv("XE_NO_MTP", "1", 1);
+        xep::set_env("XE_NO_MTP", "1");
     }
     if (qwen4_moe_type && suffix_k > 0) {
         if (dflash_dir.empty()) {

@@ -1,4 +1,5 @@
 build/
+build-win/
 kernels/build/
 kernels/*.bin
 kernels/*.spv

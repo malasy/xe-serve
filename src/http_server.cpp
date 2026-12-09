@@ -15,16 +15,7 @@
 #include "json_mini.hpp"
 #include "response_history.hpp"
 #include "responses_api.hpp"
-
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/random.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "platform.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -66,17 +57,17 @@ bool stop_requested() {
 
 using xe2::to_lower_ascii;
 
-bool send_all(int fd, const char* data, size_t len) {
+bool send_all(xep::sock_t fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        long long n = xep::net_send(fd, data + sent, len - sent, MSG_NOSIGNAL);
         if (n <= 0) return false;
         sent += (size_t)n;
     }
     return true;
 }
 
-bool send_str(int fd, const std::string& s) {
+bool send_str(xep::sock_t fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
@@ -126,7 +117,7 @@ std::string build_cors_headers(const std::string& cors_origin, const std::string
            (preflight ? "Access-Control-Max-Age: 600\r\nVary: Access-Control-Request-Headers\r\n" : "");
 }
 
-bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
+bool send_http_body(xep::sock_t fd, int status, const char* status_text, const std::string& body,
                     const std::string& cors_origin, const char* content_type, bool keep_alive = false,
                     const std::string& extra_headers = "") {
     std::ostringstream oss;
@@ -140,7 +131,7 @@ bool send_http_body(int fd, int status, const char* status_text, const std::stri
     return send_str(fd, oss.str());
 }
 
-bool send_http_json(int fd, int status, const char* status_text, const std::string& body,
+bool send_http_json(xep::sock_t fd, int status, const char* status_text, const std::string& body,
                     const std::string& cors_origin, bool keep_alive = false,
                     const std::string& extra_headers = "") {
     return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8",
@@ -190,7 +181,7 @@ std::string build_generation_headers(const GenerateStats& st, const xe2::Samplin
     return h;
 }
 
-void send_http_error(int fd, int status, const char* status_text, const std::string& message,
+void send_http_error(xep::sock_t fd, int status, const char* status_text, const std::string& message,
                      const std::string& cors_origin, const char* type = "invalid_request_error") {
     std::string body = "{\"error\":{\"message\":" + json_escape(message) +
                        ",\"type\":" + json_escape(type) + "}}";
@@ -199,7 +190,7 @@ void send_http_error(int fd, int status, const char* status_text, const std::str
 
 // 401 for a missing or wrong API key. One message for both cases: the response must not tell a
 // caller whether a key was close.
-void send_http_unauthorized(int fd, const std::string& cors_origin) {
+void send_http_unauthorized(xep::sock_t fd, const std::string& cors_origin) {
     const std::string body =
         "{\"error\":{\"message\":\"Missing or invalid API key (expected 'Authorization: Bearer <key>')\","
         "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}";
@@ -214,7 +205,7 @@ void send_http_unauthorized(int fd, const std::string& cors_origin) {
     send_str(fd, oss.str());
 }
 
-bool send_sse_headers(int fd, const std::string& cors_origin) {
+bool send_sse_headers(xep::sock_t fd, const std::string& cors_origin) {
     std::string hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -245,7 +236,7 @@ struct ReadLimits {
 };
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
-int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
+int read_http_request(xep::sock_t fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
                       const std::string& api_key = "", const ReadLimits& limits = {}) {
     std::string raw;
     raw.swap(read_ahead);
@@ -261,24 +252,24 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
     // Waits for the next bytes in short slices so a shutdown is noticed even when the peer never
     // sends anything (a blocking recv would hold its thread, and the drain, for the socket timeout).
     // Returns 0 with n > 0 on data, otherwise the HTTP status to reply with.
-    auto recv_step = [&](ssize_t& n) -> int {
+    auto recv_step = [&](long long& n) -> int {
         while (true) {
             if (stop_requested()) return 503;
             if (read_expired()) return 408;
-            pollfd pfd{fd, POLLIN, 0};
-            int pr = ::poll(&pfd, 1, 200);
+            xep::pollfd pfd{fd, POLLIN, 0};
+            int pr = xep::net_poll(&pfd, 1, 200);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 return 400;
             }
             if (pr == 0) continue;
-            n = ::recv(fd, buf, sizeof(buf), 0);
+            n = xep::net_recv(fd, buf, sizeof(buf), 0);
             return n > 0 ? 0 : 400;
         }
     };
 
     while (hdr_end == std::string::npos) {
-        ssize_t n = 0;
+        long long n = 0;
         int st = recv_step(n);
         if (st != 0) return st;
         raw.append(buf, (size_t)n);
@@ -341,7 +332,7 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         auto ensure_bytes = [&](size_t need) -> int {
             if (need > max_body_bytes + 2) return 413;
             while (stream.size() < need) {
-                ssize_t n = 0;
+                long long n = 0;
                 int st = recv_step(n);
                 if (st != 0) return st;
                 stream.append(buf, (size_t)n);
@@ -352,7 +343,7 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
             size_t crlf = stream.find("\r\n");
             while (crlf == std::string::npos) {
                 if (stream.size() > 64) return 400; // chunk-size line too long
-                ssize_t n = 0;
+                long long n = 0;
                 int st = recv_step(n);
                 if (st != 0) return st;
 
@@ -413,7 +404,7 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         if (content_len > max_body_bytes) return 413;
         if (content_len > rest.size() && !send_continue()) return 400;
         while (rest.size() < content_len) {
-            ssize_t n = 0;
+            long long n = 0;
             int st = recv_step(n);
             if (st != 0) return st;
 
@@ -1292,12 +1283,12 @@ const char* http_status_text(int status) {
     }
 }
 
-void send_anthropic_error(int fd, int status, const std::string& message, const std::string& cors_origin) {
+void send_anthropic_error(xep::sock_t fd, int status, const std::string& message, const std::string& cors_origin) {
     send_http_json(fd, status, http_status_text(status),
                    xe2::anthropic::error_body(xe2::anthropic::error_type_for_status(status), message), cors_origin);
 }
 
-void send_openai_error(int fd, int status, const std::string& message, const std::string& type,
+void send_openai_error(xep::sock_t fd, int status, const std::string& message, const std::string& type,
                        const std::string& code, const std::string& cors_origin) {
     send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code), cors_origin);
 }
@@ -1627,7 +1618,7 @@ struct GenResult {
 // Runs generation for a prepared request: token stream -> UTF-8 decode -> reasoning split ->
 // stop strings (visible text only) -> tool-call parsing -> sink events.
 GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, const GenerateFn& generate_fn,
-                         PreparedChat& p, int cfd, const GenSink& sink, xe2::HttpMetricsRegistry& metrics) {
+                         PreparedChat& p, xep::sock_t cfd, const GenSink& sink, xe2::HttpMetricsRegistry& metrics) {
     GenResult r;
     const bool is_chat = p.is_chat;
     const bool tools_enabled = p.tools_enabled;
@@ -1698,10 +1689,10 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     int cb_tok_count = 0;
     auto peer_disconnected = [&]() -> bool {
-        struct pollfd pfd{};
+        xep::pollfd pfd{};
         pfd.fd = cfd;
         pfd.events = POLLRDHUP | POLLHUP | POLLERR;
-        if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR))) {
+        if (xep::net_poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR))) {
             r.client_disconnected = true;
             return true;
         }
@@ -1870,23 +1861,23 @@ int run_openai_http_server(
     GenerateFn generate_fn) {
     check_default_thinking_budget(cfg, tok);
     g_stop_server.store(0, std::memory_order_relaxed);
-    ::signal(SIGPIPE, SIG_IGN);
-    ::signal(SIGINT, handle_signal);
-    ::signal(SIGTERM, handle_signal);
+    xep::net_init();
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
 
-    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    xep::sock_t srv_fd = xep::net_socket(AF_INET, SOCK_STREAM, 0);
     if (srv_fd < 0) {
         std::cerr << "[http] socket() failed\n";
         return 1;
     }
     int opt = 1;
-    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    xep::net_set_int_opt(srv_fd, SOL_SOCKET, SO_REUSEADDR, opt);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)cfg.port);
     std::string bind_host = (cfg.host == "localhost") ? "127.0.0.1" : cfg.host;
-    if (::inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1) {
+    if (xep::net_pton_v4(bind_host.c_str(), &addr.sin_addr) != 1) {
         addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
@@ -1896,18 +1887,18 @@ int run_openai_http_server(
         } else {
             if (res) ::freeaddrinfo(res);
             std::cerr << "[http] Invalid bind host IPv4 address: " << cfg.host << "\n";
-            ::close(srv_fd);
+            xep::net_close(srv_fd);
             return 1;
         }
     }
-    if (::bind(srv_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+    if (xep::net_bind(srv_fd, (sockaddr*)&addr, (int)sizeof(addr)) < 0) {
         std::cerr << "[http] bind(" << cfg.host << ":" << cfg.port << ") failed: " << std::strerror(errno) << "\n";
-        ::close(srv_fd);
+        xep::net_close(srv_fd);
         return 1;
     }
-    if (::listen(srv_fd, 64) < 0) {
+    if (xep::net_listen(srv_fd, 64) < 0) {
         std::cerr << "[http] listen() failed\n";
-        ::close(srv_fd);
+        xep::net_close(srv_fd);
         return 1;
     }
 
@@ -1952,7 +1943,7 @@ int run_openai_http_server(
     // Last time a non-health request finished (guarded by conn_mu); drives --idle-exit.
     auto last_activity = std::chrono::steady_clock::now();
 
-    auto handle_request = [&](int cfd, HttpRequest& req, bool keep_alive, bool& reused) {
+    auto handle_request = [&](xep::sock_t cfd, HttpRequest& req, bool keep_alive, bool& reused) {
         struct ActivityGuard {
             std::mutex& mu;
             int& count;
@@ -2533,9 +2524,9 @@ int run_openai_http_server(
         }
     };
 
-    auto handle_client = [&](int cfd) {
+    auto handle_client = [&](xep::sock_t cfd) {
         xe2::run_http_connection(cfd, stop_requested,
-            [&](int fd, HttpRequest& req, std::string& ra) {
+            [&](xep::sock_t fd, HttpRequest& req, std::string& ra) {
                 return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
                                            ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds});
             },
@@ -2550,7 +2541,7 @@ int run_openai_http_server(
     try {
         pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
     } catch (const std::exception& e) {
-        ::close(srv_fd);
+        xep::net_close(srv_fd);
         std::cerr << "[http] Cannot start worker pool: " << e.what() << '\n';
         return 1;
     }
@@ -2572,28 +2563,27 @@ int run_openai_http_server(
                 break;
             }
         }
-        pollfd pfd{srv_fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 200);
+        xep::pollfd pfd{srv_fd, POLLIN, 0};
+        int pr = xep::net_poll(&pfd, 1, 200);
         if (pr <= 0) continue;
         sockaddr_in caddr{};
-        socklen_t clen = sizeof(caddr);
-        int cfd = ::accept(srv_fd, (sockaddr*)&caddr, &clen);
+        int clen = (int)sizeof(caddr);
+        xep::sock_t cfd = xep::net_accept(srv_fd, (sockaddr*)&caddr, &clen);
         if (cfd < 0) continue;
         if (stop_requested()) {
-            ::close(cfd);
+            xep::net_close(cfd);
             continue;
         }
 
         if (!pool->enqueue(cfd)) {
-            timeval write_timeout{0, 200000};
-            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout));
+            xep::net_set_timeout(cfd, SO_SNDTIMEO, 200);
             send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached",
                             cfg.cors_origin, "rate_limit_error");
-            ::close(cfd);
+            xep::net_close(cfd);
         }
     }
 
-    ::close(srv_fd);
+    xep::net_close(srv_fd);
     pool->stop();
     std::cout << "\n[http] Shutdown complete.\n" << std::flush;
     return 0;

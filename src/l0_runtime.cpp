@@ -6,6 +6,7 @@
 #include "env_num.hpp"
 #include "vram_reserve.hpp"
 #include "spin_wait.hpp"
+#include "platform.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -349,7 +350,7 @@ L0Runtime::~L0Runtime() {
                 continue;
             }
         }
-        std::free(ip.first);
+        xep::aligned_free(ip.first);
     }
     imported_host_allocs_.clear();
     if (owns_context_ && context_) zeContextDestroy(context_);
@@ -670,16 +671,16 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
     const size_t alloc_bytes = ((bytes == 0 ? 4096u : bytes) + 4095u) & ~size_t(4095u);
     imported_host_allocs_.reserve(imported_host_allocs_.size() + 1);
     void* ptr = nullptr;
-    if (::posix_memalign(&ptr, 4096, alloc_bytes) != 0 || ptr == nullptr) return nullptr;
+    if (xep::aligned_alloc_ptr(&ptr, 4096, alloc_bytes) != 0 || ptr == nullptr) return nullptr;
     uint8_t* p = static_cast<uint8_t*>(ptr);
     for (size_t off = 0; off < alloc_bytes; off += 4096) p[off] = 0;
     const ze_result_t r = zex_import_ext_ptr_(driver_, ptr, alloc_bytes);
     if (r != ZE_RESULT_SUCCESS) {
-        std::free(ptr);
+        xep::aligned_free(ptr);
         return nullptr;
     }
     try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
-        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) std::free(ptr);
+        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) xep::aligned_free(ptr);
         throw;
     }
     return ptr;
@@ -696,7 +697,7 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     if (queue_) sync_queue();
     ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
     imported_host_allocs_.erase(it);
-    std::free(ptr);
+    xep::aligned_free(ptr);
 }
 
 bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
